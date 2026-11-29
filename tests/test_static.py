@@ -2997,3 +2997,18 @@ class TestRunProgressContract:
         for body in (progress, addendum):
             for flag in ("--after", "--rebuilt", "--mode serial"):
                 assert flag not in body, f"a stage executor is told to pass {flag}"
+
+    def test_claude_md_documents_the_stage_marks(self):
+        # The wiki is outside the suite's reach; CLAUDE.md is not.
+        text = (REPO / "CLAUDE.md").read_text()
+        entries = {
+            "run_progress.py": ("- `scripts/run_progress.py` — ",
+                                ("`after`", "`rebuilt`", "--after", "--rebuilt", "field-only")),
+            "feature-implement": ("- **`feature-implement`** —",
+                                  ("--after", "--mode parallel", "--mode serial", "--rebuilt")),
+        }
+        for name, (lead, phrases) in entries.items():
+            line = self._line(text, lead)
+            assert line, f"CLAUDE.md has no {name} entry"
+            for phrase in phrases:
+                assert phrase in line, f"CLAUDE.md's {name} entry never names {phrase!r}"
