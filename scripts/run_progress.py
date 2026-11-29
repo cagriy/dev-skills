@@ -354,6 +354,8 @@ def _stage(number: int, title) -> dict:
         "executor": None,
         "batch": None,
         "mode": None,
+        "after": None,
+        "rebuilt": False,
         "started_at": None,
         "finished_at": None,
         "seconds": None,
@@ -683,9 +685,27 @@ def _require_unit(run, unit, command):
                          f"(use {other})")
 
 
+def _validate_stage_call(run, numbers, status, after) -> None:
+    """Refuse the whole call before any stage changes."""
+    if status is None:
+        known = {s["number"] for s in run["stages"]}
+        missing = [n for n in numbers if n not in known]
+        if missing:
+            raise ValueError(f"stage {missing[0]} is not in this run: "
+                             "only a call with --status adds a stage")
+    if after is not None:
+        lowest = min(numbers)
+        if lowest == 1:
+            raise ValueError("--after is not valid for stage 1: no stage comes before it")
+        if not 1 <= after < lowest:
+            raise ValueError(f"--after must be between 1 and {lowest - 1}")
+
+
 def set_stages(run, numbers, status, now, *, sha=None, prior=False, title=None,
-               executor=None, batch=None, mode=None, note=None) -> None:
+               executor=None, batch=None, mode=None, after=None, rebuilt=False,
+               note=None) -> None:
     _require_unit(run, "stage", "stage")
+    _validate_stage_call(run, numbers, status, after)
     by_number = {s["number"]: s for s in run["stages"]}
     for number in numbers:
         stage = by_number.get(number)
@@ -695,9 +715,13 @@ def set_stages(run, numbers, status, now, *, sha=None, prior=False, title=None,
         elif title:
             stage["title"] = _clip(title, 300)
         for key, value in (("sha", sha), ("executor", executor), ("batch", batch),
-                           ("mode", mode), ("note", _clip(note, 500))):
+                           ("mode", mode), ("after", after), ("note", _clip(note, 500))):
             if value is not None:
                 stage[key] = value
+        if rebuilt:
+            stage["rebuilt"] = True
+        if status is None:
+            continue  # a field-only call: status and timing stay as they are
         if status == "done":
             if stage["status"] == "done":
                 continue  # a landing or a back-fill: only the fields above move
@@ -1066,13 +1090,15 @@ def _parse_args(argv):
     stage = commands.add_parser("stage", add_help=False)
     stage.add_argument("--run", dest="run_id", required=True)
     stage.add_argument("--stage", dest="spec", required=True, type=parse_stage_list)
-    stage.add_argument("--status", required=True, choices=STAGE_STATUSES)
+    stage.add_argument("--status", choices=STAGE_STATUSES)
     stage.add_argument("--sha", type=_sha)
     stage.add_argument("--prior", action="store_true")
     stage.add_argument("--title")
     stage.add_argument("--executor", choices=("main", "subagent"))
     stage.add_argument("--batch", type=_positive(int))
     stage.add_argument("--mode", choices=("serial", "parallel"))
+    stage.add_argument("--after", type=int)
+    stage.add_argument("--rebuilt", action="store_true")
     stage.add_argument("--note")
 
     enter = commands.add_parser("enter", add_help=False)
@@ -1093,8 +1119,13 @@ def _parse_args(argv):
     finish.add_argument("--note")
 
     args = parser.parse_args(argv)
-    if args.command == "stage" and args.prior and args.status != "done":
-        raise _ArgError("--prior goes only with --status done")
+    if args.command == "stage":
+        if args.prior and args.status != "done":
+            raise _ArgError("--prior goes only with --status done")
+        fields = ("sha", "title", "executor", "batch", "mode", "after", "note")
+        if (args.status is None and not args.rebuilt
+                and all(getattr(args, n) is None for n in fields)):
+            raise _ArgError("stage needs --status or a field to set")
     if args.command == "init":
         numbers = [n for n, _ in args.stage]
         if len(numbers) != len(set(numbers)):
@@ -1174,7 +1205,7 @@ def _run_stage(args) -> None:
     _change(args, lambda run, now: set_stages(
         run, args.spec, args.status, now, sha=args.sha, prior=args.prior,
         title=args.title, executor=args.executor, batch=args.batch, mode=args.mode,
-        note=args.note,
+        after=args.after, rebuilt=args.rebuilt, note=args.note,
     ))
 
 

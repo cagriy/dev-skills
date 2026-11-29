@@ -7,6 +7,7 @@ by whatever the user points at it (a status line, a pane, a dashboard), so the
 shape, the arithmetic and the never-break-the-run rule are pinned here.
 """
 
+import copy
 import json
 import sys
 import threading
@@ -525,6 +526,229 @@ class TestStages:
         assert progress(config).read_text() == before
 
 
+# --- stage marks: after, rebuilt and field-only calls ---------------------
+
+
+class TestStageMarks:
+    """`after` names the gate a blocked stage waits on, `rebuilt` flags a
+    parallel build that did not land, and a call without `--status` sets
+    fields only — the facts a reader draws before a stage starts."""
+
+    @staticmethod
+    def _refused(capsys, config, rid, *argv):
+        """Run `stage --run <rid> …`; assert exit 0 and the file unchanged."""
+        before = progress(config).read_text()
+        code, out = run(capsys, "stage", "--run", rid, *argv)
+        assert code == 0
+        assert progress(config).read_text() == before
+        return out
+
+    @staticmethod
+    def _stages(config, rid):
+        return {s["number"]: s for s in record(config, rid)["stages"]}
+
+    def test_after_sets_the_anchor(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "3", "blocked", "--after", "2", "--note", "x")
+        three = self._stages(config, rid)[3]
+        assert three["after"] == 2
+        assert three["status"] == "blocked"
+        assert three["note"] == "x"
+
+    def test_after_is_checked_against_the_lowest_stage_named(
+        self, capsys, config, clock, repo
+    ):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "3-4", "blocked", "--after", "2")
+        stages = self._stages(config, rid)
+        assert [stages[3]["after"], stages[4]["after"]] == [2, 2]
+        out = self._refused(capsys, config, rid, "--stage", "3-4", "--status", "blocked",
+                            "--after", "3")
+        assert out == f"{SKIP}--after must be between 1 and 2\n"
+
+    def test_an_out_of_range_after_changes_nothing(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        for k in ("0", "-1", "3", "4"):
+            out = self._refused(capsys, config, rid, "--stage", "3", "--status", "blocked",
+                                "--after", k)
+            assert out == f"{SKIP}--after must be between 1 and 2\n", k
+        out = self._refused(capsys, config, rid, "--stage", "1", "--status", "blocked",
+                            "--after", "1")
+        assert out == f"{SKIP}--after is not valid for stage 1: no stage comes before it\n"
+        out = self._refused(capsys, config, rid, "--stage", "3", "--status", "blocked",
+                            "--after", "x")
+        assert out == f"{SKIP}argument --after: invalid int value: 'x'\n"
+
+    def test_after_leaves_every_other_field(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "2", "pending", "--batch", "4", "--mode", "parallel",
+              "--note", "n", "--executor", "main")
+        stage(capsys, rid, "2", "blocked", "--after", "1")
+        two = self._stages(config, rid)[2]
+        assert two["after"] == 1
+        assert two["status"] == "blocked"
+        assert (two["batch"], two["mode"], two["note"], two["executor"]) == (
+            4, "parallel", "n", "main")
+
+    def test_after_survives_later_calls(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "2", "blocked", "--after", "1")
+        stage(capsys, rid, "2", "running")
+        clock.at(60)
+        stage(capsys, rid, "2", "done", "--sha", "abc1234")
+        assert self._stages(config, rid)[2]["after"] == 1
+
+    def test_rebuilt_flags_the_stage_for_good(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "2", "pending", "--rebuilt")
+        assert self._stages(config, rid)[2]["rebuilt"] is True
+        stage(capsys, rid, "2", "running")
+        clock.at(60)
+        stage(capsys, rid, "2", "done")
+        run(capsys, "stage", "--run", rid, "--stage", "2", "--mode", "serial")
+        two = self._stages(config, rid)[2]
+        assert two["mode"] == "serial"
+        assert two["rebuilt"] is True
+
+    def test_pending_with_rebuilt_takes_a_done_stage_back(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "2", "running", "--batch", "3", "--mode", "parallel")
+        clock.at(300)
+        stage(capsys, rid, "2", "done", "--sha", "abc1234")
+        done_before = record(config, rid)["progress"]["done"]
+        clock.at(360)
+        stage(capsys, rid, "2", "pending", "--rebuilt")
+        two = self._stages(config, rid)[2]
+        assert two["status"] == "pending"
+        assert (two["started_at"], two["finished_at"], two["seconds"]) == (None, None, None)
+        assert (two["mode"], two["batch"]) == ("parallel", 3)
+        assert two["rebuilt"] is True
+        assert record(config, rid)["progress"]["done"] == done_before - 1
+
+    def test_a_call_without_status_sets_fields_only(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        code, out = run(capsys, "stage", "--run", rid, "--stage", "1-2", "--batch", "2",
+                        "--mode", "parallel")
+        assert code == 0
+        assert not out.startswith(SKIP), out
+        r = record(config, rid)
+        stages = self._stages(config, rid)
+        assert [(stages[n]["batch"], stages[n]["mode"]) for n in (1, 2)] == [
+            (2, "parallel"), (2, "parallel")]
+        assert [stages[n]["status"] for n in (1, 2)] == ["pending", "pending"]
+        assert r["phase"] == "readiness"
+        assert r["loop_started_at"] is None
+
+        # A done, a running, a blocked and a pending stage.
+        stage(capsys, rid, "1", "running")
+        clock.at(300)
+        stage(capsys, rid, "1", "done", "--sha", "abc1234")
+        stage(capsys, rid, "2", "running")
+        stage(capsys, rid, "3", "blocked", "--note", "gate")
+        keys = ("status", "prior", "started_at", "finished_at", "seconds")
+        before = record(config, rid)
+        clock.at(900)
+        code, out = run(capsys, "stage", "--run", rid, "--stage", "1-4", "--batch", "5",
+                        "--mode", "parallel")
+        assert not out.startswith(SKIP), out
+        after = record(config, rid)
+        for old, new in zip(before["stages"], after["stages"]):
+            assert (new["batch"], new["mode"]) == (5, "parallel"), new["number"]
+            assert [new[k] for k in keys] == [old[k] for k in keys], new["number"]
+        assert (after["phase"], after["loop_started_at"]) == (
+            before["phase"], before["loop_started_at"])
+
+    def test_remarking_serial_keeps_the_batch(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        stage(capsys, rid, "2", "pending", "--batch", "3", "--mode", "parallel")
+        run(capsys, "stage", "--run", rid, "--stage", "2", "--mode", "serial")
+        two = self._stages(config, rid)[2]
+        assert two["mode"] == "serial"
+        assert two["batch"] == 3
+
+    def test_a_call_without_status_never_adds_a_stage(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        out = self._refused(capsys, config, rid, "--stage", "9", "--mode", "serial")
+        assert out == f"{SKIP}stage 9 is not in this run: only a call with --status adds a stage\n"
+        assert len(record(config, rid)["stages"]) == 4
+        out = self._refused(capsys, config, rid, "--stage", "3,9", "--mode", "serial")
+        assert "stage 9 is not in this run" in out
+        assert self._stages(config, rid)[3]["mode"] is None
+
+    def test_a_call_with_nothing_to_set_is_refused(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        out = self._refused(capsys, config, rid, "--stage", "2")
+        assert out == f"{SKIP}stage needs --status or a field to set\n"
+
+    def test_new_stage_records_carry_the_two_keys(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        one = record(config, rid)["stages"][0]
+        assert list(one) == [
+            "number", "title", "status", "prior", "sha", "executor", "batch", "mode",
+            "after", "rebuilt", "started_at", "finished_at", "seconds", "note",
+        ]
+        assert one["after"] is None
+        assert one["rebuilt"] is False
+        assert load(config)["schema"] == 2
+
+    def test_a_record_without_the_new_keys_takes_them(self, capsys, config, clock, repo):
+        rid = init(capsys, repo)
+        doc = load(config)
+        for s in next(r for r in doc["runs"] if r["id"] == rid)["stages"]:
+            s.pop("after", None)
+            s.pop("rebuilt", None)
+        progress(config).write_text(json.dumps(doc))
+        for argv in (("3", "blocked", "--after", "2"), ("2", "pending", "--rebuilt"),
+                     ("1", "running"), ("1", "done")):
+            code, out = stage(capsys, rid, *argv)
+            assert code == 0
+            assert not out.startswith(SKIP), (argv, out)
+        stages = self._stages(config, rid)
+        assert [n for n, s in stages.items() if "after" in s] == [3]
+        assert [n for n, s in stages.items() if "rebuilt" in s] == [2]
+        assert stages[3]["after"] == 2
+        assert stages[2]["rebuilt"] is True
+
+    def test_the_briefs_run(self, capsys, config, clock, repo):
+        # Design §5 Control flow on eight stages: gates 5 and 7, dependent 6
+        # behind 5, dependent 8 behind both, parallel batch 2 = stages 2-3.
+        rid = init(capsys, repo, stages=8)
+        stage(capsys, rid, "1", "done", "--prior")
+        stage(capsys, rid, "5,7", "blocked", "--note", "device gate")
+        stage(capsys, rid, "6", "blocked", "--after", "5", "--note",
+              "after Stage 5's device gate")
+        stage(capsys, rid, "8", "blocked", "--after", "7", "--note",
+              "after Stage 7's device gate")
+        run(capsys, "update", "--run", rid, "--phase", "stages", "--strategy", "s")
+        run(capsys, "stage", "--run", rid, "--stage", "2-3", "--batch", "2",
+            "--mode", "parallel")
+        run(capsys, "stage", "--run", rid, "--stage", "3", "--mode", "serial")
+        stages = self._stages(config, rid)
+        assert [stages[n]["after"] for n in (5, 7)] == [None, None]
+        assert (stages[6]["after"], stages[8]["after"]) == (5, 7)
+        for n in (5, 6, 7, 8):
+            assert (stages[n]["batch"], stages[n]["mode"]) == (None, None), n
+        assert (stages[2]["batch"], stages[2]["mode"], stages[2]["status"]) == (
+            2, "parallel", "pending")
+        assert (stages[3]["batch"], stages[3]["mode"]) == (2, "serial")
+        assert (stages[4]["batch"], stages[4]["mode"]) == (None, None)
+        p = record(config, rid)["progress"]
+        assert (p["blocked"], p["remaining"]) == (4, 3)
+
+    def test_validate_stage_call_refuses_before_any_change(self):
+        run_ = {"unit": "stage", "stages": [rp._stage(n, None) for n in (1, 2, 3)]}
+        pristine = copy.deepcopy(run_)
+        # (status, numbers, after): an unknown stage, stage 1, out of range.
+        for status, numbers, after in ((None, [4], None), ("blocked", [1], 1),
+                                       ("blocked", [3], 3)):
+            with pytest.raises(ValueError):
+                rp._validate_stage_call(run_, numbers, status, after)
+            assert run_ == pristine, numbers
+        for status, numbers, after in ((None, [2, 3], None), ("blocked", [3], 2)):
+            rp._validate_stage_call(run_, numbers, status, after)
+            assert run_ == pristine, numbers
+
+
 # --- steps and the per-step estimate --------------------------------------
 
 
@@ -797,7 +1021,9 @@ class TestUpdateAndFinish:
 class TestSafety:
     def test_garbage_arguments_never_raise(self, capsys, config, clock):
         for argv in ([], ["nope"], ["stage"], ["enter"], ["finish", "--run"],
-                     ["update", "--phase", "x"], ["stage", "--file", "x.json"]):
+                     ["update", "--phase", "x"], ["stage", "--file", "x.json"],
+                     ["stage", "--run", "0badc0de", "--stage", "2", "--after", "x"],
+                     ["stage", "--run", "0badc0de", "--stage", "2"]):
             code, out = run(capsys, *argv)
             assert code == 0
             assert out.startswith(SKIP)
