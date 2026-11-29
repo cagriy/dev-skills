@@ -2885,3 +2885,115 @@ class TestRunProgressContract:
         bullet = re.search(r"^- \*\*Progress is tracked.*$", skill_text("feature-implement"),
                            re.MULTILINE)
         assert "exit status" in bullet.group(0)
+
+    @staticmethod
+    def _line(text, lead):
+        """The whole line that starts with `lead`, or None."""
+        found = re.search(rf"^{re.escape(lead)}.*$", text, re.MULTILINE)
+        return found.group(0) if found else None
+
+    @staticmethod
+    def _item(section, n):
+        """Numbered list item `n.`, up to item `n + 1.`, sub-bullets included."""
+        start = section.index(f"\n{n}. ")
+        return section[start:section.index(f"\n{n + 1}. ", start)]
+
+    def test_implement_anchors_stages_waiting_on_a_gate(self):
+        text = skill_text("feature-implement")
+        start, end = step_span(text, 2)
+        blocked = [rest for command, rest in re.findall(self.CALL_RE, text[start:end])
+                   if command == "stage" and "--status blocked" in rest]
+        assert any("--status blocked --after <k> --note" in rest for rest in blocked), (
+            "Step 2 has no call recording a dependent with --after <k>"
+        )
+        assert any("--status blocked --note" in rest and "--after" not in rest
+                   for rest in blocked), "Step 2 has no call recording a gate without --after"
+        start, end = step_span(text, 4)
+        step4 = text[start:end]
+        for phrase in ("--after <k>", "highest-numbered", "**gate**", "**dependent**",
+                       "gets no `--after`"):
+            assert phrase in step4, f"Step 4 never names {phrase!r}"
+
+    def test_implement_marks_parallel_batches_after_the_strategy_line(self):
+        text = skill_text("feature-implement")
+        section = text[text.index("### Resolving the execution strategy"):
+                       text.index("#### Parallel batches")]
+        strategy = section.index("PROGRESS update --run <progress_run> --phase stages --strategy")
+        mark = re.compile(
+            r"PROGRESS stage --run <progress_run> --stage [^`]*--batch <K> --mode parallel")
+        found = mark.search(section, strategy)
+        assert found, "no parallel mark after the strategy line is recorded"
+        assert "--status" not in found.group(0), "the parallel mark must not set a status"
+        para = section[section.rfind("\n\n", 0, found.start()):
+                       section.find("\n\n", found.end())]
+        for phrase in ("never named", "done", "blocked", "Direct"):
+            assert phrase in para, f"the parallel-mark paragraph never names {phrase!r}"
+
+    def test_implement_keeps_the_marks_true(self):
+        text = skill_text("feature-implement")
+        lead = "**Keep the marks true.**"
+        assert lead in text, "no **Keep the marks true.** paragraph"
+        start = text.index(lead)
+        end = text.index("\n**", start)
+        assert text.index("#### Parallel batches") < start < end < text.index("#### Serial units")
+        para = text[start:end]
+        for part in ("PROGRESS stage --run <progress_run> --stage <list> --mode serial",
+                     "PROGRESS stage --run <progress_run> --stage <N> --status pending --rebuilt",
+                     "rejected launch", "demoted", "worktree cannot be created",
+                     "stop building in parallel",
+                     "landing check", "cherry-pick conflict", "red partial"):
+            assert part in para, f"**Keep the marks true** never names {part!r}"
+        serial = text[text.index("#### Serial units"):text.index("#### Parallel batch procedure")]
+        batch = text[text.index("#### Parallel batch procedure"):
+                     text.index("#### Subagent contract")]
+        sites = {
+            "the shrink rule": self._line(text, "**Shrink the next unit"),
+            "Serial units item 4": self._item(serial, 4),
+            "batch procedure item 2": self._item(batch, 2),
+            "batch procedure item 5": self._item(batch, 5),
+            "batch procedure item 6": self._item(batch, 6),
+        }
+        for site, body in sites.items():
+            assert body and "Keep the marks true" in body, (
+                f"{site} never points at **Keep the marks true**"
+            )
+
+    def test_field_only_calls_carry_no_status(self):
+        forms = (
+            r"^ --run <progress_run> --stage <[^>]+> --batch <K> --mode parallel$",
+            r"^ --run <progress_run> --stage <[^>]+> --mode serial$",
+        )
+        seen = set()
+        for command, rest in self.calls("feature-implement"):
+            # A call whose arguments start with `…` is prose naming a call made elsewhere.
+            if command != "stage" or rest.strip().startswith("…") or "--status" in rest:
+                continue
+            matched = [form for form in forms if re.match(form, rest)]
+            assert matched, f"`PROGRESS stage{rest}` sets no status and is not a mark"
+            seen.update(matched)
+        assert seen == set(forms), f"missing mark forms: {set(forms) - seen}"
+
+    def test_only_a_refused_after_is_retried(self):
+        text = skill_text("feature-implement")
+        for lead in ("- **Never blocks the run.**", "- **Progress is tracked"):
+            line = self._line(text, lead)
+            assert line, f"feature-implement: no {lead!r} bullet"
+            for part in ("`--after`", "once more"):
+                assert part in line, f"feature-implement: {lead!r} never names {part!r}"
+        for slug in self.STEP_SKILLS:
+            text = skill_text(slug)
+            never = self._line(text, "- **Never blocks the run.**")
+            assert "never retried or investigated" in never, slug
+            for line in (never, self._line(text, "- **Progress is tracked")):
+                assert "--after" not in line, f"{slug}: a step skill retries an --after call"
+
+    def test_subagents_never_mark(self):
+        # Guard: marking is the main agent's alone; stage executors only record
+        # their own start and commit.
+        text = skill_text("feature-implement")
+        contract = text[text.index("#### Subagent contract"):text.index("#### Parallel addendum")]
+        progress = self._line(contract, "- **Progress** — ")
+        addendum = text[text.index("#### Parallel addendum"):text.index("### 5a.")]
+        for body in (progress, addendum):
+            for flag in ("--after", "--rebuilt", "--mode serial"):
+                assert flag not in body, f"a stage executor is told to pass {flag}"
