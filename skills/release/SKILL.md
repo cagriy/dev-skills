@@ -1,6 +1,6 @@
 ---
 name: release
-description: Release the current project — version bump, changelog update, commit, tag, push. Detects the project language (Python, Swift, or generic manifest) and applies the language-specific concerns inline; one shared procedure for everything else. Given no release type, it picks one from what the release contains — minor for a new feature or a large change, patch otherwise — and asks the user to confirm a minor before releasing it.
+description: Release the current project — version bump, changelog update, commit, tag, push. Detects the project language (Python, Swift, C/C++ firmware, or generic manifest) and applies the language-specific concerns inline; one shared procedure for everything else. Given no release type, it picks one from what the release contains — minor for a new feature or a large change, patch otherwise — and asks the user to confirm a minor before releasing it.
 argument-hint: "[major|minor|patch]"
 allowed-tools:
   - Read
@@ -23,6 +23,7 @@ Inspect the repository root. First matching row top-down wins:
 |----------|---------------------|
 | **Python** | `pyproject.toml`, `setup.py`, `setup.cfg`, `requirements.txt`, or `uv.lock` |
 | **Swift** | `Package.swift`, or a `*.xcodeproj` / `*.xcworkspace` directory |
+| **C/C++ firmware** | a `version.h` at the root or one directory below (e.g. `firmware/version.h`) holding a `"X.Y.Z"` version string |
 | **Generic** | none of the above — any manifest listed in the Generic section |
 
 ## Step 2 — Read the current version
@@ -146,6 +147,14 @@ Each section defines only its deltas from the core procedure: **version source(s
 - **Version source(s)**: every `MARKETING_VERSION = X.Y.Z` instance in the `*.xcodeproj/project.pbxproj` (there is typically one per build configuration — update them all). If the current value is `X.Y` format, treat it as `X.Y.0`.
 - **Extra pre-commit steps**: none.
 - **Changelog policy**: if `CHANGELOG.md` does not exist, create it in Keep a Changelog format with a brief summary of releases to date (derive from existing git tags/history), then add the new version section as in core Step 6.
+
+### C/C++ firmware
+
+Firmware projects (ESPHome components, Arduino, PlatformIO) that carry their version as a string constant in a header.
+
+- **Version source(s)**: the `"X.Y.Z"` string literal on the line declaring the version in `version.h` (e.g. `static const char VERSION[] = "1.0.0";` or `#define FIRMWARE_VERSION "1.0.0"`). If more than one `version.h` matches, or one header holds more than one version string, stop and ask the user which is the source.
+- **Extra pre-commit steps**: none.
+- **Changelog policy**: update if present; if absent, skip and mention it in the report.
 
 ### Generic (fallback)
 

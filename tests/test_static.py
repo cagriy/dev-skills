@@ -2666,6 +2666,48 @@ class TestReleaseTypeContract:
         )
 
 
+class TestReleaseFirmwareSection:
+    """release detects C/C++ firmware by a `version.h` header.
+
+    Firmware repos (e.g. ESPHome components) carry their version as a string
+    constant in a header, not in a manifest, so without this section the
+    generic fallback stops with "No version manifest found". The detection row
+    must sit above Generic, and the section must name the header as the
+    version source.
+    """
+
+    def skill(self):
+        return skill_text("release")
+
+    def section(self):
+        parts = self.skill().split("### C/C++ firmware")
+        assert len(parts) == 2, "release has no `### C/C++ firmware` language section"
+        return parts[1].split("\n### ")[0]
+
+    def test_detection_row_sits_above_generic(self):
+        table = self.step_one()
+        rows = re.findall(r"^\| \*\*(.+?)\*\* \|", table, re.MULTILINE)
+        assert "C/C++ firmware" in rows, "release Step 1 has no C/C++ firmware row"
+        assert rows.index("C/C++ firmware") < rows.index("Generic"), (
+            "the firmware row must be matched before the Generic fallback"
+        )
+        row = re.search(r"^\| \*\*C/C\+\+ firmware\*\* \|(.+)$", table, re.MULTILINE).group(1)
+        assert "version.h" in row, "the firmware row must detect by a version.h header"
+
+    def step_one(self):
+        text = self.skill()
+        start, end = step_span(text, 1)
+        return text[start:end]
+
+    def test_section_names_the_header_as_version_source(self):
+        section = self.section()
+        assert "**Version source(s)**" in section and "version.h" in section, (
+            "the firmware section must name version.h as the version source"
+        )
+        for key in ("**Extra pre-commit steps**", "**Changelog policy**"):
+            assert key in section, f"the firmware section must define {key}"
+
+
 class TestRunProgressContract:
     """feature-storm, feature-design, feature-plan, feature-implement and
     bug-fix all write one live progress file through scripts/run_progress.py,
