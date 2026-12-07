@@ -2708,6 +2708,77 @@ class TestReleaseFirmwareSection:
             assert key in section, f"the firmware section must define {key}"
 
 
+
+class TestReleaseFirmwareAssets:
+    """release publishes the firmware binary with the tag.
+
+    A firmware release is usable only once its binary exists: the owner
+    uploads it to the device over the air. The C/C++ firmware section defines
+    that binary as a release asset. The skill is generic, so publishing stays
+    each project's choice: assets go out only for a repo that already publishes
+    GitHub releases. Five things break silently under a casual edit: that
+    opt-in; the build tool's version coming from one project's habits instead
+    of the tool's own record; the binary being built from a working tree that
+    holds uncommitted changes rather than from the tag; a binary that embeds
+    secrets being published; and the report not saying whether a GitHub
+    release was made.
+    """
+
+    def frontmatter(self):
+        m = re.match(r"---\n(.*?)\n---\n", self.skill(), re.DOTALL)
+        assert m, "release: missing frontmatter"
+        return m.group(1)
+
+    def skill(self):
+        return skill_text("release")
+
+    def section(self):
+        parts = self.skill().split("### C/C++ firmware")
+        assert len(parts) == 2, "release has no `### C/C++ firmware` language section"
+        return parts[1].split("\n### ")[0]
+
+    def step(self, n):
+        text = self.skill()
+        start, end = step_span(text, n)
+        return text[start:end]
+
+    def test_firmware_section_defines_its_assets(self):
+        section = self.section()
+        assert "**Release assets**" in section, "the firmware section must define **Release assets**"
+        assert "uvx esphome@" in section, "the firmware section must build with a pinned ESPHome"
+        assert ".esphome/storage/" in section and "esphome_version" in section, (
+            "the firmware section must take ESPHome's version from ESPHome's own build record"
+        )
+        assert "firmware.ota.bin" in section, "the firmware section must name the OTA binary"
+
+    def test_a_config_with_secrets_is_never_published(self):
+        assert "!secret" in self.section(), (
+            "the firmware section must refuse to publish a binary built from a config with secrets"
+        )
+
+    def test_push_step_builds_from_the_tag_and_publishes(self):
+        step = self.step(10)
+        assert "**Release assets.**" in step, "Step 10 must publish the language's release assets"
+        assert "git worktree add --detach" in step, (
+            "Step 10 must build from the tag, not from a working tree with uncommitted changes"
+        )
+        assert "gh release create" in step, "Step 10 must create the GitHub release"
+
+    def test_assets_are_published_only_for_a_repo_that_publishes_releases(self):
+        step = self.step(10)
+        assert "gh release list" in step, (
+            "Step 10 must publish assets only when the repo already has a GitHub release"
+        )
+
+    def test_description_names_no_build_system(self):
+        description = re.search(r"^description: (.*)$", self.frontmatter(), re.MULTILINE).group(1)
+        assert "ESPHome" not in description, "the generic skill's description must not name one build system"
+
+    def test_report_says_whether_a_release_was_published(self):
+        assert re.search(r"^  - GitHub release vX\.Y\.Z", self.step(11), re.MULTILINE), (
+            "release's report must name the GitHub release and its assets"
+        )
+
 class TestRunProgressContract:
     """feature-storm, feature-design, feature-plan, feature-implement and
     bug-fix all write one live progress file through scripts/run_progress.py,

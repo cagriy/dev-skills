@@ -1,6 +1,6 @@
 ---
 name: release
-description: Release the current project — version bump, changelog update, commit, tag, push. Detects the project language (Python, Swift, C/C++ firmware, or generic manifest) and applies the language-specific concerns inline; one shared procedure for everything else. Given no release type, it picks one from what the release contains — minor for a new feature or a large change, patch otherwise — and asks the user to confirm a minor before releasing it.
+description: Release the current project — version bump, changelog update, commit, tag, push, and release assets on a GitHub release for projects that publish them. Detects the project language (Python, Swift, C/C++ firmware, or generic manifest) and applies the language-specific concerns inline; one shared procedure for everything else. Given no release type, it picks one from what the release contains — minor for a new feature or a large change, patch otherwise — and asks the user to confirm a minor before releasing it.
 argument-hint: "[major|minor|patch]"
 allowed-tools:
   - Read
@@ -13,7 +13,7 @@ disable-model-invocation: true
 
 # Release Skill
 
-One skill for releasing any project. The core procedure is shared; everything language-specific — where the version lives, extra pre-commit steps, changelog policy — is defined in the **Language sections** at the bottom. Detect the language first, then run the core procedure using that section's rules.
+One skill for releasing any project. The core procedure is shared; everything language-specific — where the version lives, extra pre-commit steps, changelog policy, release assets — is defined in the **Language sections** at the bottom. Detect the language first, then run the core procedure using that section's rules.
 
 ## Step 1 — Detect the language
 
@@ -120,6 +120,22 @@ git push origin vX.Y.Z
 
 Do not ask for confirmation — the user has standing authorisation for `/release` to run end-to-end (see Notes). If no remote is configured, skip the push and tell the user the local commit + tag are in place. If the push fails (auth, protected branch, etc.), surface the error verbatim and do **not** roll back the commit or tag — the user can finish the push manually.
 
+**Release assets.** Only when the language section defines them, the tag is on the remote, and the repo already publishes GitHub releases: `gh release list --limit 1` prints one. Publishing is each project's choice, so without an earlier release build nothing, and say in the report that one `gh release create vX.Y.Z <assets>` opts the project in for every later release. Build them from the tag itself: in place when `git status --porcelain` prints nothing, since the working tree then is the tag; otherwise in a throwaway detached worktree, so uncommitted changes never reach a published binary:
+
+```bash
+WT=$(mktemp -d) && git worktree add --detach "$WT" vX.Y.Z
+# build in "$WT", copy the assets out, then:
+git worktree remove --force "$WT"
+```
+
+Then publish a GitHub release for the tag with the assets attached:
+
+```bash
+gh release create vX.Y.Z <assets> --title vX.Y.Z --generate-notes
+```
+
+When `gh release view vX.Y.Z` shows a release already exists, attach to it with `gh release upload vX.Y.Z <assets>` instead; never `--clobber` an asset already there. If the build fails, the remote is not on GitHub, or `gh` is missing or not signed in, skip the GitHub release, surface the error verbatim and keep the commit and tag.
+
 ## Step 11 — Report
 
 ```
@@ -128,6 +144,7 @@ Do not ask for confirmation — the user has standing authorisation for `/releas
   - Updated <version source(s)>
   - Updated CHANGELOG.md            ← only if it was updated
   - Tag vX.Y.Z pushed               ← or "created locally (no remote)"
+  - GitHub release vX.Y.Z with <assets>   ← only when the language section defines assets: published, or why not
 ```
 
 ---
@@ -155,6 +172,7 @@ Firmware projects (ESPHome components, Arduino, PlatformIO) that carry their ver
 - **Version source(s)**: the `"X.Y.Z"` string literal on the line declaring the version in `version.h` (e.g. `static const char VERSION[] = "1.0.0";` or `#define FIRMWARE_VERSION "1.0.0"`). If more than one `version.h` matches, or one header holds more than one version string, stop and ask the user which is the source.
 - **Extra pre-commit steps**: none.
 - **Changelog policy**: update if present; if absent, skip and mention it in the report.
+- **Release assets**: the over-the-air binary of an ESPHome config: a `*.yaml` beside `version.h` with a top-level `esphome:` block. Build it with the ESPHome version the config was last built with, from ESPHome's own record `esphome_version` in `<config dir>/.esphome/storage/<config>.yaml.json` (read it in the main working tree; a throwaway worktree has no `.esphome/`): `uvx esphome@X.Y.Z compile <config>.yaml`, or `uvx esphome compile <config>.yaml` when there is no record. The binary lands at `<config dir>/.esphome/build/<name>/.pioenvs/<name>/firmware.ota.bin`, `<name>` being `esphome: name:`; copy it to a temporary directory as `<name>-vX.Y.Z.ota.bin` and attach that. **Never publish a binary built from a config that uses `!secret` or sets a literal `password:` or `key:`**, counting files it pulls in with `!include` or `packages:`: the binary embeds those values. Skip the GitHub release and name the line that stopped it. Other build systems (PlatformIO, Arduino) define no assets: skip and say so in the report.
 
 ### Generic (fallback)
 
